@@ -4,6 +4,7 @@ node_modules/
 __pycache__/
 
 01_Media/
+02_Music/
 04_Output/
 05_Tracking/
 temp/
