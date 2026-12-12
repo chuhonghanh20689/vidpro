@@ -3,6 +3,7 @@ node_modules/
 .venv-*/
 __pycache__/
 
+01_Media/
 04_Output/
 05_Tracking/
 temp/
