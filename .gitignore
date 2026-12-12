@@ -4,6 +4,7 @@ node_modules/
 __pycache__/
 
 04_Output/
+05_Tracking/
 temp/
 temp_*/
 logs/

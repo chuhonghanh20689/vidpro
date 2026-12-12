@@ -23,5 +23,5 @@ if errorlevel 1 (
   exit /b 1
 )
 echo.
-echo Done. Next: install FFmpeg and Piper as described in README.md.
+echo Done. Next: run setup_kokoro.bat and install FFmpeg as described in README.md.
 pause

@@ -1,0 +1,19 @@
+{
+  "activePool": "Pool_Bridal",
+  "videosPerRun": 1,
+  "openingNoRepeatWindow": 3,
+  "mediaPools": {
+    "Default": {
+      "folder": "01_Media",
+      "productUrl": "https://lovecoatednail.etsy.com"
+    },
+    "Pool_Bridal": {
+      "folder": "01_Media/Pool_Bridal",
+      "productUrl": "https://lovecoatednail.etsy.com/listing/4512131718/ivory-wedding-nails-press-on-luxury"
+    },
+    "Pool_Quiet_Luxury": {
+      "folder": "01_Media/Pool_Quiet_Luxury",
+      "productUrl": ""
+    }
+  }
+}

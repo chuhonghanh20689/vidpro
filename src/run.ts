@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { deflateSync } from "node:zlib";
+import { randomInt } from "node:crypto";
 
 type Settings = {
   output: { width: number; height: number; fps: number; videoCodec: string; preset: string; crf: number };
@@ -22,7 +23,7 @@ type Settings = {
   };
   audio: { musicVolume: number; voiceVolume: number };
   subtitles: { enabled: boolean; fontName: string; fontSize: number; marginV: number };
-  media: { selection: string; imageDurationFallback: number; videoAudio: boolean };
+  media: { selection: string; imageDurationFallback: number; videoAudio: boolean; openingDuration?: number };
   render: { transitionSeconds: number; keepTempFiles: boolean };
 };
 
@@ -293,7 +294,7 @@ function subtitleEnableExpression(entries: string[]): string {
   return ranges.length ? ranges.join("+") : "0";
 }
 
-async function renderOne(contentFile: string, settings: Settings, media: string[], music: string[]) {
+async function renderOne(contentFile: string, settings: Settings, media: string[], music: string[], outputName?: string): Promise<string> {
   const story = fs.readFileSync(contentFile, "utf8").trim();
   const paragraphs = splitStory(story);
   if (!paragraphs.length) throw new Error(`Empty story: ${path.basename(contentFile)}`);
@@ -339,7 +340,8 @@ async function renderOne(contentFile: string, settings: Settings, media: string[
     let mediaIndex = 0;
     let sceneIndex = 0;
     while (visualStart < totalNarration - 0.001) {
-      const sceneDuration = Math.min(targetSceneSeconds, totalNarration - visualStart);
+      const sceneTarget = sceneIndex === 0 ? Math.max(2, settings.media.openingDuration || 3) : targetSceneSeconds;
+      const sceneDuration = Math.min(sceneTarget, totalNarration - visualStart);
       const source = media[mediaIndex % media.length];
       const clip = path.join(work, `scene_${String(sceneIndex).padStart(3, "0")}.mkv`);
       const isImage = IMAGE_EXT.has(path.extname(source).toLowerCase());
@@ -398,7 +400,7 @@ async function renderOne(contentFile: string, settings: Settings, media: string[
     const srt = subtitleEntries.map((entry, i) => `${i + 1}\n${entry}\n`).join("\n");
     fs.writeFileSync(srtFile, srt, "utf8");
 
-    const outputFile = path.join(DIRS.out, `${safeName(path.parse(contentFile).name)}.mp4`);
+    const outputFile = path.join(DIRS.out, `${safeName(outputName || path.parse(contentFile).name)}.mp4`);
     const { videoCodec, preset, crf } = settings.output;
     // Keep subtitle glyphs fully opaque white. The rounded PNG is the only
     // background layer; ASS must not add its own box or semi-transparent edge.
@@ -462,59 +464,333 @@ async function renderOne(contentFile: string, settings: Settings, media: string[
 
     execFileSync("ffmpeg", args, { stdio: "inherit" });
     console.log(`\nCreated: ${outputFile}`);
+    return outputFile;
   } finally {
     if (!settings.render.keepTempFiles) fs.rmSync(work, { recursive: true, force: true });
   }
 }
+type DailyConfig = {
+  activePool: string;
+  videosPerRun: number;
+  openingNoRepeatWindow: number;
+  mediaPools: Record<string, { folder: string; productUrl: string }>;
+};
+type VideoInfoConfig = {
+  titleTemplate: string;
+  descriptionTemplate: string;
+  cta: string;
+  hashtag: string;
+  limits: { title: number; description: number; cta: number; hashtag: number; finalCaption?: number };
+};
+type ContentRecord = { contentId: string; fileName: string; status: "pending" | "used"; usedAt?: string; videoId?: string };
+type VideoRecord = {
+  videoId: string; sequence: number; contentId: string; contentFile: string; mediaPool: string;
+  outputFile: string; status: "rendered" | "uploaded"; createdAt: string; driveFolderId?: string;
+  driveFolderName?: string; spreadsheetUrl?: string; productUrl: string; publishValues?: string[][];
+};
+type Tracking = { nextSequence: number; contents: ContentRecord[]; videos: VideoRecord[]; openingHistory: string[] };
+
+const TRACK_DIR = path.join(ROOT, "05_Tracking");
+const TRACK_FILE = path.join(TRACK_DIR, "tracking.json");
+const DAILY_FILE = path.join(DIRS.config, "daily.json");
+const VIDEO_INFO_FILE = path.join(DIRS.config, "video_info.json");
+
+function readJson<T>(file: string): T {
+  return JSON.parse(fs.readFileSync(file, "utf8")) as T;
+}
+function writeJsonAtomic(file: string, value: unknown) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(value, null, 2), "utf8");
+  fs.renameSync(temp, file);
+}
+function loadDotEnv() {
+  const file = path.join(ROOT, ".env");
+  if (!fs.existsSync(file)) return;
+  for (const raw of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const index = line.indexOf("=");
+    if (index < 1) continue;
+    const key = line.slice(0, index).trim();
+    let value = line.slice(index + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
+    if (!process.env[key]) process.env[key] = value;
+  }
+}
+function slugify(value: string) {
+  return value.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 70) || "story";
+}
+function contentSort(a: string, b: string) {
+  const an = path.basename(a), bn = path.basename(b);
+  const am = an.match(/^(\d+)/), bm = bn.match(/^(\d+)/);
+  if (am && bm && Number(am[1]) !== Number(bm[1])) return Number(am[1]) - Number(bm[1]);
+  if (am && !bm) return -1;
+  if (!am && bm) return 1;
+  return an.localeCompare(bn, undefined, { numeric: true, sensitivity: "base" });
+}
+function contentKey(file: string) { return path.basename(file, path.extname(file)); }
+function loadTracking(contents: string[]): Tracking {
+  fs.mkdirSync(TRACK_DIR, { recursive: true });
+  let tracking: Tracking;
+  if (fs.existsSync(TRACK_FILE)) tracking = readJson<Tracking>(TRACK_FILE);
+  else tracking = { nextSequence: 1, contents: [], videos: [], openingHistory: [] };
+  const known = new Set(tracking.contents.map(x => x.contentId));
+  for (const file of contents) {
+    const id = contentKey(file);
+    if (!known.has(id)) tracking.contents.push({ contentId: id, fileName: path.basename(file), status: "pending" });
+  }
+  // Keep deleted source files in tracking; never reset historical usage.
+  tracking.nextSequence = Math.max(1, tracking.nextSequence || 1, ...tracking.videos.map(v => v.sequence + 1));
+  writeJsonAtomic(TRACK_FILE, tracking);
+  return tracking;
+}
+function shuffle<T>(items: T[]): T[] {
+  const result = [...items];
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+function selectRandomizedMedia(files: string[], history: string[], noRepeatWindow: number) {
+  const recent = new Set(history.slice(-Math.max(0, noRepeatWindow)));
+  const possibleOpeners = files.filter(file => !recent.has(path.resolve(file)));
+  const openerPool = possibleOpeners.length ? possibleOpeners : files;
+  const opener = openerPool[randomInt(openerPool.length)];
+  const rest = shuffle(files.filter(file => file !== opener));
+  return { media: [opener, ...rest], opener: path.resolve(opener) };
+}
+function replaceTokens(template: string, values: Record<string, string>) {
+  return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (_, key: string) => values[key] ?? "");
+}
+function truncateAtWord(value: string, maxLength: number) {
+  const text = value.replace(/\s+/g, " ").trim();
+  if (text.length <= maxLength) return text;
+  if (maxLength <= 0) return "";
+  const clipped = text.slice(0, maxLength + 1);
+  const lastSpace = clipped.lastIndexOf(" ");
+  return (lastSpace > Math.floor(maxLength * 0.6) ? clipped.slice(0, lastSpace) : text.slice(0, maxLength)).trim();
+}
+function makeVideoInfo(contentFile: string, productUrl: string, config: VideoInfoConfig) {
+  const raw = fs.readFileSync(contentFile, "utf8").trim();
+  const contentTitle = path.parse(contentFile).name.replace(/^\d+[_\s-]*/, "").replace(/[_-]+/g, " ").trim();
+  const firstSentence = splitSentences(raw.replace(/\s+/g, " "))[0] || contentTitle;
+  const title = truncateAtWord(replaceTokens(config.titleTemplate, { contentTitle, firstSentence }), config.limits.title);
+  const cta = truncateAtWord(config.cta || "Shop here", config.limits.cta);
+  const hashtag = truncateAtWord(config.hashtag, config.limits.hashtag);
+  // The publisher consumes the five existing columns and places this CTA + URL
+  // at the very beginning of the final caption. Reserve room for that prefix,
+  // the description and the hashtags within the strict cross-platform limit.
+  const finalCaptionLimit = config.limits.finalCaption || 500;
+  const linkPrefix = `${cta}: ${productUrl}`;
+  const separatorLength = 4; // blank lines around the description
+  const reservedLength = linkPrefix.length + separatorLength + hashtag.length;
+  if (reservedLength >= finalCaptionLimit) {
+    throw new Error(`CTA, Product URL and hashtags already exceed the ${finalCaptionLimit}-character cross-platform caption limit. Shorten the URL or hashtags.`);
+  }
+  const descriptionBudget = Math.min(
+    config.limits.description,
+    finalCaptionLimit - reservedLength,
+  );
+  const description = truncateAtWord(
+    replaceTokens(config.descriptionTemplate, { contentTitle, contentText: raw, firstSentence }),
+    descriptionBudget,
+  );
+  const finalCaptionLength = linkPrefix.length + separatorLength + description.length + hashtag.length;
+  if (finalCaptionLength > finalCaptionLimit) {
+    throw new Error(`Generated caption is ${finalCaptionLength} characters; limit is ${finalCaptionLimit}.`);
+  }
+  return [
+    ["title", "description", "cta", "hashtag", "url"],
+    [title, description, cta, hashtag, productUrl],
+  ];
+}
+
+function requiredEnv(name: string) {
+  const value = process.env[name]?.trim();
+  if (!value) throw new Error(`Google Drive upload is not configured. Add ${name} to .env when you are ready.`);
+  return value;
+}
+async function googleAccessToken() {
+  const response = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: requiredEnv("GOOGLE_CLIENT_ID"), client_secret: requiredEnv("GOOGLE_CLIENT_SECRET"), refresh_token: requiredEnv("GOOGLE_REFRESH_TOKEN"), grant_type: "refresh_token" }),
+  });
+  const payload: any = await response.json();
+  if (!response.ok || !payload.access_token) throw new Error(`Google OAuth refresh failed: ${JSON.stringify(payload)}`);
+  return payload.access_token as string;
+}
+async function googleApi(token: string, url: string, init: RequestInit = {}) {
+  const headers = new Headers(init.headers || {}); headers.set("authorization", `Bearer ${token}`);
+  const response = await fetch(url, { ...init, headers });
+  const raw = await response.text();
+  let data: any = {};
+  try { data = raw ? JSON.parse(raw) : {}; } catch { data = { raw }; }
+  if (!response.ok) throw new Error(`Google API ${response.status}: ${JSON.stringify(data)}`);
+  return data;
+}
+async function driveFindChild(token: string, parentId: string, name: string) {
+  const q = `'${parentId}' in parents and name = '${name.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}' and trashed = false`;
+  const params = new URLSearchParams({ q, fields: "files(id,name,mimeType,webViewLink)", pageSize: "100" });
+  const result = await googleApi(token, `https://www.googleapis.com/drive/v3/files?${params}`);
+  return (result.files || [])[0] || null;
+}
+async function driveCreateFolder(token: string, parentId: string, name: string) {
+  const existing = await driveFindChild(token, parentId, name);
+  if (existing) return existing;
+  return googleApi(token, "https://www.googleapis.com/drive/v3/files?fields=id,name", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name, mimeType: "application/vnd.google-apps.folder", parents: [parentId] }),
+  });
+}
+async function driveUploadVideo(token: string, folderId: string, filePath: string) {
+  const existing = await driveFindChild(token, folderId, "video.mp4");
+  if (existing) return existing;
+  const boundary = `vidpro_${Date.now()}`;
+  const metadata = JSON.stringify({ name: "video.mp4", mimeType: "video/mp4", parents: [folderId] });
+  const video = fs.readFileSync(filePath);
+  const body = Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n`),
+    Buffer.from(`--${boundary}\r\nContent-Type: video/mp4\r\n\r\n`), video,
+    Buffer.from(`\r\n--${boundary}--`),
+  ]);
+  return googleApi(token, "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size,webViewLink", {
+    method: "POST", headers: { "content-type": `multipart/related; boundary=${boundary}` }, body,
+  });
+}
+async function createVideoSheet(token: string, folderId: string, values: string[][]) {
+  const existing = await driveFindChild(token, folderId, "video-info");
+  const sheet = existing?.id
+    ? { spreadsheetId: existing.id, spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${existing.id}/edit` }
+    : await googleApi(token, "https://sheets.googleapis.com/v4/spreadsheets", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ properties: { title: "video-info" }, sheets: [{ properties: { title: "Publish Info", gridProperties: { frozenRowCount: 1 } } }] }),
+  });
+  if (!existing) {
+    const file = await googleApi(token, `https://www.googleapis.com/drive/v3/files/${sheet.spreadsheetId}?fields=id,parents`);
+    const params = new URLSearchParams({ addParents: folderId, fields: "id,parents,webViewLink" });
+    if (file.parents?.length) params.set("removeParents", file.parents.join(","));
+    await googleApi(token, `https://www.googleapis.com/drive/v3/files/${sheet.spreadsheetId}?${params}`, { method: "PATCH" });
+  }
+  const range = encodeURIComponent("'Publish Info'!A1:E2");
+  await googleApi(token, `https://sheets.googleapis.com/v4/spreadsheets/${sheet.spreadsheetId}/values/${range}?valueInputOption=RAW`, {
+    method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ values }),
+  });
+  return { spreadsheetUrl: sheet.spreadsheetUrl };
+}
+async function uploadVideoBundle(record: VideoRecord, values: string[][], parentId: string) {
+  const token = await googleAccessToken();
+  const root = await googleApi(token, `https://www.googleapis.com/drive/v3/files/${parentId}?fields=id,name,mimeType,capabilities(canAddChildren)`);
+  if (root.mimeType !== "application/vnd.google-apps.folder") throw new Error("Configured Google Drive parent ID is not a folder.");
+  if (root.capabilities?.canAddChildren === false) throw new Error("Google account cannot add files to the configured Drive folder.");
+  const folder = await driveCreateFolder(token, parentId, record.driveFolderName!);
+  await driveUploadVideo(token, folder.id, record.outputFile);
+  const sheet = await createVideoSheet(token, folder.id, values);
+  record.driveFolderId = folder.id;
+  record.spreadsheetUrl = sheet.spreadsheetUrl;
+  record.status = "uploaded";
+}
+
 async function main() {
-  ensureFolders();
-  console.log("\n==================================");
-  console.log("             VIDPRO");
-  console.log("      Local Story Video Maker");
-  console.log("==================================\n");
+  ensureFolders(); loadDotEnv();
+  console.log("\\n==================================");
+  console.log("             VIDPRO DAILY");
+  console.log("==================================\\n");
   const settings = readSettings();
-  checkTool("ffmpeg", ["-version"]);
-  checkTool("ffprobe", ["-version"]);
-  if (settings.voice.enabled) {
-    const engine = settings.voice.engine || "piper";
-    if (engine === "kokoro") {
-      const pythonPath = path.resolve(ROOT, settings.voice.pythonPath || ".venv-kokoro/Scripts/python.exe");
-      if (!fs.existsSync(pythonPath)) throw new Error(`Kokoro is not installed. Run setup_kokoro.bat first. Missing: ${pythonPath}`);
-    } else {
-      checkTool("python", ["-m", "piper_tts", "--help"]);
-    }
-  }
-
-  const media = listFiles(DIRS.media, MEDIA_EXT);
-  const music = listFiles(DIRS.music, MUSIC_EXT);
-  const contents = listFiles(DIRS.content, new Set([".txt"]));
-  console.log(`Media: ${media.length} | Music: ${music.length} | Content files: ${contents.length}`);
-  if (!media.length) throw new Error("Add at least one image or video to 01_Media.");
-  if (!contents.length) throw new Error("Add at least one .txt story file to 03_Content.");
+  const daily = readJson<DailyConfig>(DAILY_FILE);
+  const infoConfig = readJson<VideoInfoConfig>(VIDEO_INFO_FILE);
+  checkTool("ffmpeg", ["-version"]); checkTool("ffprobe", ["-version"]);
   if (!settings.voice.enabled) throw new Error("Voice-over is disabled. Enable it in config/settings.json.");
+  if ((settings.voice.engine || "piper") === "kokoro") {
+    const pythonPath = path.resolve(ROOT, settings.voice.pythonPath || ".venv-kokoro/Scripts/python.exe");
+    if (!fs.existsSync(pythonPath)) throw new Error(`Kokoro is not installed. Run setup_kokoro.bat first. Missing: ${pythonPath}`);
+  } else checkTool("python", ["-m", "piper_tts", "--help"]);
 
-  const rl = createInterface({ input, output });
-  try {
-    console.log("\nStory files:");
-    contents.forEach((f, i) => console.log(`  ${i + 1}. ${path.basename(f)}`));
-    const answer = await rl.question("\nEnter a number to render, or A to render all: ");
-    const selected = answer.trim().toLowerCase() === "a"
-      ? contents
-      : [contents[Number(answer.trim()) - 1]].filter(Boolean);
-    if (!selected.length) throw new Error("No valid story selected.");
-    for (const file of selected) {
-      console.log(`\nRendering ${path.basename(file)}...`);
-      await renderOne(file, settings, media, music);
+  const pool = daily.mediaPools[daily.activePool];
+  if (!pool) throw new Error(`Unknown activePool '${daily.activePool}' in config/daily.json.`);
+  if (!pool.productUrl?.trim()) throw new Error(`Product URL is missing for media pool '${daily.activePool}'. Add productUrl in config/daily.json.`);
+  if (!/^https?:\/\//i.test(pool.productUrl.trim())) throw new Error(`Product URL for media pool '${daily.activePool}' must start with https:// or http://.`);
+  const mediaDir = path.resolve(ROOT, pool.folder);
+  if (!fs.existsSync(mediaDir)) throw new Error(`Media pool folder not found: ${mediaDir}`);
+  const media = listFiles(mediaDir, MEDIA_EXT);
+  const music = listFiles(DIRS.music, MUSIC_EXT);
+  const contents = listFiles(DIRS.content, new Set([".txt"])).sort(contentSort);
+  if (!media.length) throw new Error(`No supported media found in ${mediaDir}.`);
+  if (!contents.length) throw new Error("Add numbered .txt voice-over content files to 03_Content.");
+  const tracking = loadTracking(contents);
+  console.log(`Media pool: ${daily.activePool} (${media.length} files) | Music: ${music.length} | Content: ${contents.length}`);
+
+  // A rendered item can be uploaded later without consuming the voice-over again.
+  const uploadReady = tracking.videos.filter(v => v.status === "rendered" && fs.existsSync(v.outputFile));
+  const googleConfigured = Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET && process.env.GOOGLE_REFRESH_TOKEN);
+  if (uploadReady.length && googleConfigured) {
+    for (const record of uploadReady) {
+      try {
+        const contentFile = path.join(DIRS.content, record.contentFile);
+        const values = record.publishValues || makeVideoInfo(contentFile, record.productUrl, infoConfig);
+        await uploadVideoBundle(record, values, process.env.GOOGLE_DRIVE_FOLDER_ID || "1XPqPta8tk4MTp1tYFJCwMldVcZYXQoOF");
+        writeJsonAtomic(TRACK_FILE, tracking);
+        console.log(`Uploaded pending video ${record.videoId}.`);
+      } catch (error) {
+        console.error(`Upload retry failed for ${record.videoId}:`, error);
+      }
     }
-    console.log("\nVidPro finished.");
-  } finally {
-    rl.close();
   }
+
+  const pending = contents.map(file => tracking.contents.find(c => c.fileName === path.basename(file)))
+    .filter((c): c is ContentRecord => Boolean(c && c.status === "pending"));
+  if (!pending.length) {
+    console.log("No pending voice-over content. All available content has been used.");
+    if (!googleConfigured) console.log("Google upload skipped: credentials have not been added to .env yet.");
+    return;
+  }
+
+  const count = Math.max(1, Math.floor(daily.videosPerRun || 1));
+  for (const content of pending.slice(0, count)) {
+    const contentFile = path.join(DIRS.content, content.fileName);
+    const sequence = tracking.nextSequence++;
+    const videoId = `VIDPRO-${String(sequence).padStart(6, "0")}`;
+    const folderName = `VIDPRO_${String(sequence).padStart(6, "0")}_${slugify(content.contentId)}`;
+    const outputName = folderName;
+    const selection = selectRandomizedMedia(media, tracking.openingHistory, daily.openingNoRepeatWindow ?? 3);
+    const chosenMusic = music.length ? [music[randomInt(music.length)]] : [];
+    console.log(`\\nRendering ${content.fileName} as ${videoId}`);
+    console.log(`Opening source: ${path.basename(selection.opener)} | Media shuffled: ${selection.media.length}`);
+    const outputFile = await renderOne(contentFile, settings, selection.media, chosenMusic, outputName);
+
+    // Voice-over becomes Used only after the MP4 has rendered successfully.
+    content.status = "used"; content.usedAt = new Date().toISOString(); content.videoId = videoId;
+    tracking.openingHistory.push(selection.opener);
+    tracking.openingHistory = tracking.openingHistory.slice(-Math.max(5, daily.openingNoRepeatWindow ?? 3));
+    const publishValues = makeVideoInfo(contentFile, pool.productUrl, infoConfig);
+    const record: VideoRecord = {
+      videoId, sequence, contentId: content.contentId, contentFile: content.fileName, mediaPool: daily.activePool,
+      outputFile, status: "rendered", createdAt: new Date().toISOString(), driveFolderName: folderName, productUrl: pool.productUrl, publishValues,
+    };
+    tracking.videos.push(record);
+    writeJsonAtomic(TRACK_FILE, tracking);
+
+    if (googleConfigured) {
+      try {
+        await uploadVideoBundle(record, publishValues, process.env.GOOGLE_DRIVE_FOLDER_ID || "1XPqPta8tk4MTp1tYFJCwMldVcZYXQoOF");
+        writeJsonAtomic(TRACK_FILE, tracking);
+        console.log(`Uploaded ${videoId} to Google Drive. Sheet: ${record.spreadsheetUrl}`);
+      } catch (error) {
+        console.error(`Video rendered and tracked, but Drive upload failed for ${videoId}:`, error);
+        console.log("It will be retried on a later run while the local MP4 still exists.");
+      }
+    } else {
+      console.log("Google upload is not configured yet. MP4 saved locally; tracking status is rendered.");
+    }
+  }
+  console.log("\\nVidPro daily run finished.");
 }
 
 main().catch(err => {
-  console.error("\nVIDPRO ERROR:\n" + (err?.stack || err));
-  console.log("\nPress Enter to close.");
+  console.error("\\nVIDPRO ERROR:\\n" + (err?.stack || err));
+  console.log("\\nPress Enter to close.");
   process.stdin.resume();
   process.stdin.once("data", () => process.exit(1));
 });
