@@ -5,4 +5,3 @@ if errorlevel 1 (
   echo.
   echo VidPro stopped with an error. See the message above.
 )
-pause

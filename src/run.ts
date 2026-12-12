@@ -295,7 +295,8 @@ function subtitleEnableExpression(entries: string[]): string {
 }
 
 async function renderOne(contentFile: string, settings: Settings, media: string[], music: string[], outputName?: string): Promise<string> {
-  const story = fs.readFileSync(contentFile, "utf8").trim();
+  const content = readStoryContent(contentFile);
+  const story = content.voiceover;
   const paragraphs = splitStory(story);
   if (!paragraphs.length) throw new Error(`Empty story: ${path.basename(contentFile)}`);
 
@@ -310,7 +311,7 @@ async function renderOne(contentFile: string, settings: Settings, media: string[
   const transition = Math.min(0.6, Math.max(0.25, settings.render.transitionSeconds || 0.35));
 
   try {
-    let narrationTimeline = 0;
+    let narrationTimeline = content.hook ? 2 : 0;
     // Generate all paragraph WAVs in one Kokoro session; sentence pauses are added by the worker.
     const generatedVoiceFiles = await makeVoices(paragraphs, work, settings);
 
@@ -400,6 +401,26 @@ async function renderOne(contentFile: string, settings: Settings, media: string[
     const srt = subtitleEntries.map((entry, i) => `${i + 1}\n${entry}\n`).join("\n");
     fs.writeFileSync(srtFile, srt, "utf8");
 
+    // The hook occupies only the opening 2 seconds. Narration and captions
+    // begin afterwards, so the screen never carries both hook and subtitles.
+    const hookAssFile = path.join(work, "hook.ass");
+    if (content.hook) {
+      const assEscape = (value: string) => value.replace(/\\/g, "\\\\").replace(/{/g, "\\{").replace(/}/g, "\\}").replace(/\r?\n/g, " ");
+      const hookAss = `[Script Info]
+ScriptType: v4.00+
+PlayResX: ${width}
+PlayResY: ${height}
+ScaledBorderAndShadow: yes
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Hook,Arial,46,&H00FFFFFF,&H000000FF,&H80000000,&H60000000,0,0,0,0,100,100,1,0,1,0,0,8,100,100,430,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,Hook,,0,0,0,,{\\fad(250,350)}${assEscape(content.hook)}
+`;
+      fs.writeFileSync(hookAssFile, hookAss, "utf8");
+    }
+
     const outputFile = path.join(DIRS.out, `${safeName(outputName || path.parse(contentFile).name)}.mp4`);
     const { videoCodec, preset, crf } = settings.output;
     // Keep subtitle glyphs fully opaque white. The rounded PNG is the only
@@ -415,14 +436,17 @@ async function renderOne(contentFile: string, settings: Settings, media: string[
     args.push(...voiceInputs);
 
     const voiceStart = chosenMusic ? 2 : 1;
-    let videoFilter = "[0:v]null[vout]";
+    const hookFilter = content.hook
+      ? `[0:v]tpad=start_duration=2:start_mode=clone,subtitles='${escapeSubPath(hookAssFile)}'[hookv]`
+      : "[0:v]null[hookv]";
+    let videoFilter = `${hookFilter};[hookv]null[vout]`;
     if (settings.subtitles.enabled) {
       // Build one rounded panel per caption event. Its width follows the longest
       // caption line and its height follows the actual line count, so one-line
       // captions no longer inherit the oversized two-line panel.
       const marginV = Math.max(settings.subtitles.marginV || 50, 35);
       const panelBottom = Math.max(0, height - marginV - 270);
-      let previousVideo = "[0:v]";
+      let previousVideo = "[hookv]";
       const overlayFilters: string[] = [];
 
       subtitleEntries.forEach((entry, index) => {
@@ -457,7 +481,8 @@ async function renderOne(contentFile: string, settings: Settings, media: string[
       ? `;[voice]asplit=2[voice_sc][voice_mix];[1:a]aresample=48000,loudnorm=I=-18:TP=-2:LRA=7,volume=${Math.min(0.75, Math.max(0, settings.audio.musicVolume * 1.35))}[music];[music][voice_sc]sidechaincompress=threshold=0.08:ratio=2.5:attack=40:release=500[ducked];[ducked][voice_mix]amix=inputs=2:duration=first:dropout_transition=0[mix]`
       : "";
 
-    const audioFilter = `${voiceLabels}concat=n=${voiceFiles.length}:v=0:a=1,aresample=48000,loudnorm=I=-16:TP=-1.5:LRA=9,volume=${settings.audio.voiceVolume}[voice]${musicFilter}`;
+    const voiceDelay = content.hook ? "adelay=2000|2000," : "";
+    const audioFilter = `${voiceLabels}concat=n=${voiceFiles.length}:v=0:a=1,aresample=48000,loudnorm=I=-16:TP=-1.5:LRA=9,${voiceDelay}volume=${settings.audio.voiceVolume}[voice]${musicFilter}`;
     args.push("-filter_complex", `${audioFilter};${videoFilter}`, "-map", "[vout]", "-map", chosenMusic ? "[mix]" : "[voice]");
     args.push("-shortest", "-c:v", videoCodec, "-preset", preset, "-crf", String(crf),
       "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outputFile);
@@ -573,8 +598,33 @@ function truncateAtWord(value: string, maxLength: number) {
   const lastSpace = clipped.lastIndexOf(" ");
   return (lastSpace > Math.floor(maxLength * 0.6) ? clipped.slice(0, lastSpace) : text.slice(0, maxLength)).trim();
 }
+type StoryContent = { id: string; hook: string; voiceover: string };
+
+function readStoryContent(contentFile: string): StoryContent {
+  const ext = path.extname(contentFile).toLowerCase();
+  if (ext === ".json") {
+    const data = readJson<{ id: string; hook: string; voiceover: string }>(contentFile);
+    const fileId = path.basename(contentFile, ext);
+    if (typeof data.id !== "string" && typeof data.id !== "number") {
+      throw new Error(`Content JSON ${path.basename(contentFile)} must have an id.`);
+    }
+    if (String(data.id) !== fileId) {
+      throw new Error(`Content ID mismatch: filename is ${fileId}.json but JSON id is ${data.id}.`);
+    }
+    if (typeof data.hook !== "string" || !data.hook.trim()) {
+      throw new Error(`Content JSON ${path.basename(contentFile)} must have a non-empty hook.`);
+    }
+    if (typeof data.voiceover !== "string" || !data.voiceover.trim()) {
+      throw new Error(`Content JSON ${path.basename(contentFile)} must have a non-empty voiceover.`);
+    }
+    return { id: String(data.id), hook: data.hook.trim(), voiceover: data.voiceover.trim() };
+  }
+  const voiceover = fs.readFileSync(contentFile, "utf8").trim();
+  return { id: path.basename(contentFile, ext), hook: "", voiceover };
+}
+
 function makeVideoInfo(contentFile: string, productUrl: string, config: VideoInfoConfig) {
-  const raw = fs.readFileSync(contentFile, "utf8").trim();
+  const raw = readStoryContent(contentFile).voiceover;
   const contentTitle = path.parse(contentFile).name.replace(/^\d+[_\s-]*/, "").replace(/[_-]+/g, " ").trim();
   const firstSentence = splitSentences(raw.replace(/\s+/g, " "))[0] || contentTitle;
   const title = truncateAtWord(replaceTokens(config.titleTemplate, { contentTitle, firstSentence }), config.limits.title);
@@ -716,9 +766,9 @@ async function main() {
   if (!fs.existsSync(mediaDir)) throw new Error(`Media pool folder not found: ${mediaDir}`);
   const media = listFiles(mediaDir, MEDIA_EXT);
   const music = listFiles(DIRS.music, MUSIC_EXT);
-  const contents = listFiles(DIRS.content, new Set([".txt"])).sort(contentSort);
+  const contents = listFiles(DIRS.content, new Set([".json", ".txt"])).sort(contentSort);
   if (!media.length) throw new Error(`No supported media found in ${mediaDir}.`);
-  if (!contents.length) throw new Error("Add numbered .txt voice-over content files to 03_Content.");
+  if (!contents.length) throw new Error("Add numbered .json content files (or legacy .txt files) to 03_Content.");
   const tracking = loadTracking(contents);
   console.log(`Media pool: ${daily.activePool} (${media.length} files) | Music: ${music.length} | Content: ${contents.length}`);
 

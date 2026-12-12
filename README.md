@@ -1,6 +1,6 @@
 # VidPro — Local Story Video Maker
 
-VidPro is a standalone, local-first Windows video maker. It reads numbered voice-over `.txt` files, creates narration with the existing Kokoro voice, combines randomized local photos/videos, burns subtitles, optionally adds background music, exports MP4 files, and can upload them to the existing Google Drive publishing folder.
+VidPro is a standalone, local-first Windows video maker. It reads numbered JSON content files, creates narration with the existing Kokoro voice, combines randomized local photos/videos, burns subtitles, optionally adds background music, exports MP4 files, and can upload them to the existing Google Drive publishing folder.
 
 ## Folder layout
 
@@ -11,7 +11,7 @@ Desktop/
 └── VidPro/
     ├── 01_Media/       # .mp4 .mov .mkv .jpg .png .webp ...
     ├── 02_Music/       # .mp3 .wav .m4a ...
-    ├── 03_Content/     # numbered .txt voice-over scripts
+    ├── 03_Content/     # numbered .json content files
     ├── 04_Output/      # rendered MP4 files (safe to clean up)
     ├── 05_Tracking/    # content/video tracking (do not delete)
     ├── config/
@@ -40,16 +40,16 @@ Rendering and voice generation run locally. Google Drive upload is optional and 
 
 ## Add content
 
-Create a plain UTF-8 text file in `03_Content`, e.g. `dating_diaries_ep01.txt`.
+Create a UTF-8 JSON file in `03_Content`, with the filename matching its `id`, e.g. `001.json`.
 
-Use a blank line between narration paragraphs. Each paragraph becomes one scene and one subtitle block:
+Each file contains exactly three fields: `id`, `hook`, and `voiceover`. The hook appears alone for the first 2 seconds; voiceover and subtitles begin after it.
 
-```text
-She thought she had finally met someone different.
-
-He remembered the little things. Her favorite coffee. The songs she liked.
-
-But slowly, she started noticing something wasn't quite right.
+```json
+{
+  "id": "001",
+  "hook": "You can forgive without going back.",
+  "voiceover": "She thought she had finally met someone different.\\n\\nHe remembered the little things. Her favorite coffee. The songs she liked.\\n\\nBut slowly, she started noticing something wasn't quite right."
+}
 ```
 
 ## Add media and music
@@ -62,7 +62,7 @@ But slowly, she started noticing something wasn't quite right.
 
 ## Output
 
-Each daily run renders the next pending numbered voice-over file to a `VIDPRO_000001_...mp4` file in `04_Output`. Local output files can be deleted without resetting content tracking.
+Each daily run renders the next pending numbered content file to a `VIDPRO_000001_...mp4` file in `04_Output`. Local output files can be deleted without resetting content tracking.
 
 Default export: 1080x1920, 30 fps, H.264, AAC.
 
@@ -75,7 +75,7 @@ Edit `config/daily.json`:
 - `videosPerRun`: number of pending voice-over scripts to render per run.
 - `openingNoRepeatWindow`: number of recent opening sources to avoid reusing where possible.
 
-Add numbered scripts to `03_Content`, for example `001.txt`, `002.txt`, `003.txt`. The lowest pending number is used first. A script is marked used only after its MP4 renders successfully. Tracking is stored in `05_Tracking/tracking.json`, not inferred from `04_Output` or Google Drive.
+Add numbered JSON files to `03_Content`, for example `001.json`, `002.json`, `003.json`. The filename must match the `id` field. Legacy `.txt` files remain readable during migration. The lowest pending number is used first. A script is marked used only after its MP4 renders successfully. Tracking is stored in `05_Tracking/tracking.json`, not inferred from `04_Output` or Google Drive.
 
 `config/video_info.json` controls the shared publish metadata. Each uploaded video gets one Google Sheet named `video-info`, with one `Publish Info` tab and exactly one data row using the existing five columns: `title`, `description`, `cta`, `hashtag`, `url`. The content is kept concise for shared use on TikTok, YouTube, and Pinterest.
 
@@ -110,3 +110,4 @@ Important: set `voice.modelPath` to the relative path of your downloaded `.onnx`
 ## Privacy
 
 Stories, media, narration, and rendered files remain on your computer. VidPro does not send content to an external API.
+\n\n## Hook timing\n\nFor JSON content, the hook is shown by itself during the first 2 seconds. Voiceover audio and subtitles begin at 2 seconds, after the hook has disappeared. The hook is visual only and is not spoken.\n
