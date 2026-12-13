@@ -71,7 +71,7 @@ Default export: 1080x1920, 30 fps, H.264, AAC.
 Edit `config/daily.json`:
 - `activePool`: the media pool to use for this run.
 - `mediaPools.<name>.folder`: folder containing images and/or videos.
-- `mediaPools.<name>.productUrl`: product URL inserted into the `url` column of the publish sheet.
+- `mediaPools.<name>.productUrl`: legacy field retained for compatibility; VidPro no longer uses it for publishing URLs.
 - `videosPerRun`: number of pending voice-over scripts to render per run.
 - `openingNoRepeatWindow`: number of recent opening sources to avoid reusing where possible.
 
@@ -111,3 +111,7 @@ Important: set `voice.modelPath` to the relative path of your downloaded `.onnx`
 
 Stories, media, narration, and rendered files remain on your computer. VidPro does not send content to an external API.
 \n\n## Hook timing\n\nFor JSON content, the hook is shown by itself during the first 2 seconds. Voiceover audio and subtitles begin at 2 seconds, after the hook has disappeared. The hook is visual only and is not spoken.\n
+
+## Description pools
+
+Publishing metadata is selected from `06_Description_Pools/<activePool>/`, matching the exact `activePool` key in `config/daily.json`. Each JSON file contains one `title`, one `description`, and its own `productUrl`. VidPro randomly selects one file without repeating it until the other files in that pool have been selected. The selected title, description, URL, and source filename are saved in tracking; upload retries therefore reuse the same metadata. `mediaPools.<name>.productUrl` is now ignored and may be removed from `daily.json` later if desired.

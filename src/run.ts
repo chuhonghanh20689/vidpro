@@ -611,8 +611,10 @@ type DailyConfig = {
   activePool: string;
   videosPerRun: number;
   openingNoRepeatWindow: number;
-  mediaPools: Record<string, { folder: string; productUrl: string }>;
+  mediaPools: Record<string, { folder: string; productUrl?: string }>;
 };
+type DescriptionEntry = { title: string; description: string; productUrl: string };
+type DescriptionTracking = { fileName: string; usedAt: string };
 type VideoInfoConfig = {
   titleTemplate: string;
   descriptionTemplate: string;
@@ -624,9 +626,9 @@ type ContentRecord = { contentId: string; fileName: string; status: "pending" | 
 type VideoRecord = {
   videoId: string; sequence: number; contentId: string; contentFile: string; mediaPool: string;
   outputFile: string; status: "rendered" | "uploaded"; createdAt: string; driveFolderId?: string;
-  driveFolderName?: string; spreadsheetUrl?: string; productUrl: string; publishValues?: string[][];
+  driveFolderName?: string; spreadsheetUrl?: string; productUrl: string; descriptionFile?: string; publishValues?: string[][];
 };
-type Tracking = { nextSequence: number; contents: ContentRecord[]; videos: VideoRecord[]; openingHistory: string[] };
+type Tracking = { nextSequence: number; contents: ContentRecord[]; videos: VideoRecord[]; openingHistory: string[]; descriptionHistory?: DescriptionTracking[] };
 
 const TRACK_DIR = path.join(ROOT, "05_Tracking");
 const TRACK_FILE = path.join(TRACK_DIR, "tracking.json");
@@ -736,11 +738,38 @@ function readStoryContent(contentFile: string): StoryContent {
   return { id: path.basename(contentFile, ext), hook: "", voiceover };
 }
 
-function makeVideoInfo(contentFile: string, productUrl: string, config: VideoInfoConfig) {
-  const raw = readStoryContent(contentFile).voiceover;
-  const contentTitle = path.parse(contentFile).name.replace(/^\d+[_\s-]*/, "").replace(/[_-]+/g, " ").trim();
-  const firstSentence = splitSentences(raw.replace(/\s+/g, " "))[0] || contentTitle;
-  const title = truncateAtWord(replaceTokens(config.titleTemplate, { contentTitle, firstSentence }), config.limits.title);
+const DESCRIPTION_POOL_DIR = path.join(ROOT, "06_Description_Pools");
+
+function selectDescription(activePool: string, tracking: Tracking): { entry: DescriptionEntry; fileName: string } {
+  const poolDir = path.join(DESCRIPTION_POOL_DIR, activePool);
+  if (!fs.existsSync(poolDir)) {
+    throw new Error(`Description pool not found: ${poolDir}. Create a matching folder under 06_Description_Pools.`);
+  }
+  const files = listFiles(poolDir, new Set([".json"]));
+  if (!files.length) throw new Error(`No description JSON files found in ${poolDir}.`);
+  const entries = files.map(file => {
+    const entry = readJson<DescriptionEntry>(file);
+    if (!entry.title?.trim() || !entry.description?.trim() || !entry.productUrl?.trim()) {
+      throw new Error(`Description file must contain title, description and productUrl: ${path.basename(file)}`);
+    }
+    if (!/^https?:\/\//i.test(entry.productUrl.trim())) {
+      throw new Error(`productUrl must start with http:// or https:// in ${path.basename(file)}`);
+    }
+    return { entry, fileName: path.basename(file) };
+  });
+  const used = new Set((tracking.descriptionHistory || []).map(item => item.fileName));
+  const available = entries.filter(item => !used.has(item.fileName));
+  const selected = (available.length ? available : entries)[randomInt(available.length || entries.length)];
+  tracking.descriptionHistory = [...(tracking.descriptionHistory || []), {
+    fileName: selected.fileName,
+    usedAt: new Date().toISOString()
+  }].slice(-files.length);
+  return selected;
+}
+
+function makeVideoInfo(description: DescriptionEntry, config: VideoInfoConfig) {
+  const productUrl = description.productUrl.trim();
+  const title = truncateAtWord(description.title, config.limits.title);
   const cta = truncateAtWord(config.cta || "Shop here", config.limits.cta);
   const hashtag = truncateAtWord(config.hashtag, config.limits.hashtag);
   // The publisher consumes the five existing columns and places this CTA + URL
@@ -757,17 +786,14 @@ function makeVideoInfo(contentFile: string, productUrl: string, config: VideoInf
     config.limits.description,
     finalCaptionLimit - reservedLength,
   );
-  const description = truncateAtWord(
-    replaceTokens(config.descriptionTemplate, { contentTitle, contentText: raw, firstSentence }),
-    descriptionBudget,
-  );
-  const finalCaptionLength = linkPrefix.length + separatorLength + description.length + hashtag.length;
+  const descriptionText = truncateAtWord(description.description, descriptionBudget);
+  const finalCaptionLength = linkPrefix.length + separatorLength + descriptionText.length + hashtag.length;
   if (finalCaptionLength > finalCaptionLimit) {
     throw new Error(`Generated caption is ${finalCaptionLength} characters; limit is ${finalCaptionLimit}.`);
   }
   return [
     ["title", "description", "cta", "hashtag", "url"],
-    [title, description, cta, hashtag, productUrl],
+    [title, descriptionText, cta, hashtag, productUrl],
   ];
 }
 
@@ -873,8 +899,6 @@ async function main() {
 
   const pool = daily.mediaPools[daily.activePool];
   if (!pool) throw new Error(`Unknown activePool '${daily.activePool}' in config/daily.json.`);
-  if (!pool.productUrl?.trim()) throw new Error(`Product URL is missing for media pool '${daily.activePool}'. Add productUrl in config/daily.json.`);
-  if (!/^https?:\/\//i.test(pool.productUrl.trim())) throw new Error(`Product URL for media pool '${daily.activePool}' must start with https:// or http://.`);
   const mediaDir = path.resolve(ROOT, pool.folder);
   if (!fs.existsSync(mediaDir)) throw new Error(`Media pool folder not found: ${mediaDir}`);
   const media = listFiles(mediaDir, MEDIA_EXT);
@@ -891,8 +915,13 @@ async function main() {
   if (uploadReady.length && googleConfigured) {
     for (const record of uploadReady) {
       try {
-        const contentFile = path.join(DIRS.content, record.contentFile);
-        const values = record.publishValues || makeVideoInfo(contentFile, record.productUrl, infoConfig);
+        const values = record.publishValues || (() => {
+          const selected = selectDescription(record.mediaPool, tracking);
+          record.descriptionFile = selected.fileName;
+          record.productUrl = selected.entry.productUrl;
+          record.publishValues = makeVideoInfo(selected.entry, infoConfig);
+          return record.publishValues;
+        })();
         await uploadVideoBundle(record, values, process.env.GOOGLE_DRIVE_FOLDER_ID || "1XPqPta8tk4MTp1tYFJCwMldVcZYXQoOF");
         writeJsonAtomic(TRACK_FILE, tracking);
         console.log(`Uploaded pending video ${record.videoId}.`);
@@ -927,10 +956,12 @@ async function main() {
     content.status = "used"; content.usedAt = new Date().toISOString(); content.videoId = videoId;
     tracking.openingHistory.push(selection.opener);
     tracking.openingHistory = tracking.openingHistory.slice(-Math.max(5, daily.openingNoRepeatWindow ?? 3));
-    const publishValues = makeVideoInfo(contentFile, pool.productUrl, infoConfig);
+    const selectedDescription = selectDescription(daily.activePool, tracking);
+    const publishValues = makeVideoInfo(selectedDescription.entry, infoConfig);
     const record: VideoRecord = {
       videoId, sequence, contentId: content.contentId, contentFile: content.fileName, mediaPool: daily.activePool,
-      outputFile, status: "rendered", createdAt: new Date().toISOString(), driveFolderName: folderName, productUrl: pool.productUrl, publishValues,
+      outputFile, status: "rendered", createdAt: new Date().toISOString(), driveFolderName: folderName,
+      productUrl: selectedDescription.entry.productUrl, descriptionFile: selectedDescription.fileName, publishValues,
     };
     tracking.videos.push(record);
     writeJsonAtomic(TRACK_FILE, tracking);
