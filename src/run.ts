@@ -280,7 +280,33 @@ function writeRoundedSubtitleBackground(file: string, width = 920, height = 190,
   fs.writeFileSync(file, png);
 }
 
-function subtitleEnableExpression(entries: string[]): string {
+function writeRoundedHookBackground(file: string, width: number, height: number, radius = 34, alpha = 218) {
+  const raw = Buffer.alloc((width * 4 + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const row = y * (width * 4 + 1);
+    raw[row] = 0;
+    for (let x = 0; x < width; x++) {
+      const cx = x < radius ? radius : x >= width - radius ? width - radius - 1 : x;
+      const cy = y < radius ? radius : y >= height - radius ? height - radius - 1 : y;
+      const dx = x - cx, dy = y - cy;
+      const insideCorner = (x >= radius && x < width - radius) || (y >= radius && y < height - radius) || dx * dx + dy * dy <= radius * radius;
+      if (insideCorner) {
+        const i = row + 1 + x * 4;
+        raw[i] = 255; raw[i + 1] = 255; raw[i + 2] = 255; raw[i + 3] = alpha;
+      }
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  const png = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", ihdr), pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))
+  ]);
+  fs.writeFileSync(file, png);
+}
+
+function subtitleEnableExpression(entries: string[], offsetSeconds = 0): string {
   const ranges = entries.map(entry => {
     const match = entry.match(/(\d{2}:\d{2}:\d{2},\d{3}) --> (\d{2}:\d{2}:\d{2},\d{3})/);
     if (!match) return null;
@@ -346,19 +372,60 @@ async function renderOne(contentFile: string, settings: Settings, media: string[
       const source = media[mediaIndex % media.length];
       const clip = path.join(work, `scene_${String(sceneIndex).padStart(3, "0")}.mkv`);
       const isImage = IMAGE_EXT.has(path.extname(source).toLowerCase());
-      const clipDuration = sceneDuration + (visualStart + sceneDuration < totalNarration - 0.001 ? transition : 0);
-      const vf = isImage
-        ? `scale=${width}:${height}:force_original_aspect_ratio=increase:flags=lanczos,crop=${width}:${height},zoompan=z='min(zoom+0.0006,1.06)':d=${Math.ceil(clipDuration * fps)}:s=${width}x${height}:fps=${fps},setsar=1,format=yuv420p`
-        : `scale=${width}:${height}:force_original_aspect_ratio=increase:flags=lanczos,crop=${width}:${height},setsar=1,fps=${fps},format=yuv420p`;
+      // xfade consumes one transition-length overlap from every clip after
+      // the first. Extend every later clip (including the last) by that overlap
+      // so the final picture track covers the full narration timeline.
+      const clipDuration = sceneDuration + (sceneIndex > 0 ? transition : 0);
       const inputArgs = isImage
         ? ["-loop", "1", "-framerate", String(fps), "-i", source]
         : ["-stream_loop", "-1", "-i", source];
 
-      execFileSync("ffmpeg", [
-        "-y", ...inputArgs, "-t", String(clipDuration), "-vf", vf,
-        "-an", "-c:v", "ffv1", "-level", "3", "-pix_fmt", "yuv420p",
-        "-r", String(fps), clip
-      ], { stdio: "inherit" });
+      if (isImage) {
+        // Keep the full photo visible over a static blurred fill. Choose ONE
+        // restrained motion per image: a centered zoom OR a gentle pan.
+        const clipFrames = Math.max(2, Math.ceil(clipDuration * fps));
+        const progress = `min(on/${clipFrames - 1},1)`;
+        const motion = randomInt(7);
+        let zoomExpr = "1";
+        let xExpr = "(iw-iw/zoom)*0.5";
+        let yExpr = "(ih-ih/zoom)*0.5";
+
+        if (motion <= 2) {
+          // Zoom only: no pan.
+          zoomExpr = `1+0.15*${progress}`;
+        } else {
+          // Pan only: fixed, modest overscan; move in one direction.
+          zoomExpr = "1.12";
+          if (motion === 3) xExpr = `(iw-iw/zoom)*${progress}`;
+          else if (motion === 4) xExpr = `(iw-iw/zoom)*(1-${progress})`;
+          else if (motion === 5) yExpr = `(ih-ih/zoom)*${progress}`;
+          else yExpr = `(ih-ih/zoom)*(1-${progress})`;
+        }
+
+        const imageFilter =
+          `[0:v]split=2[bgsrc][fgsrc];` +
+          `[bgsrc]scale=${width}:${height}:force_original_aspect_ratio=increase:flags=lanczos,` +
+          `crop=${width}:${height},boxblur=24:12,setsar=1[bg];` +
+          `[fgsrc]scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=lanczos,` +
+          `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0,format=rgba,` +
+          `zoompan=z='${zoomExpr}':x='${xExpr}':y='${yExpr}':d=1:s=${width}x${height}:fps=${fps},format=rgba[fg];` +
+          `[bg][fg]overlay=(W-w)/2:(H-h)/2:format=auto,setsar=1,format=yuv420p[vout]`;
+        execFileSync("ffmpeg", [
+          "-y", ...inputArgs, "-t", String(clipDuration),
+          "-filter_complex", imageFilter, "-map", "[vout]",
+          "-an", "-c:v", "ffv1", "-level", "3", "-pix_fmt", "yuv420p",
+          "-r", String(fps), clip
+        ], { stdio: "inherit" });
+      } else {
+        const videoFilter =
+          `scale=${width}:${height}:force_original_aspect_ratio=increase:flags=lanczos,` +
+          `crop=${width}:${height},setsar=1,fps=${fps},format=yuv420p`;
+        execFileSync("ffmpeg", [
+          "-y", ...inputArgs, "-t", String(clipDuration), "-vf", videoFilter,
+          "-an", "-c:v", "ffv1", "-level", "3", "-pix_fmt", "yuv420p",
+          "-r", String(fps), clip
+        ], { stdio: "inherit" });
+      }
       clips.push(clip);
       sceneDurations.push(sceneDuration);
       visualStart += sceneDuration;
@@ -380,9 +447,12 @@ async function renderOne(contentFile: string, settings: Settings, media: string[
       for (let i = 1; i < clips.length; i++) {
         const next = `[${i}:v]`;
         const output = i === clips.length - 1 ? "[vout]" : `[vx${i}]`;
-        const offset = Math.max(0, accumulated);
+        const offset = Math.max(0, accumulated - transition);
+        // Rotate among restrained editorial transitions; avoid flashy effects.
+        const transitionStyles = ["fade", "dissolve", "smoothleft", "smoothright", "wipeleft", "wiperight", "fadeblack"];
+        const transitionStyle = transitionStyles[randomInt(transitionStyles.length)];
         filters.push(
-          `${previous}${next}xfade=transition=fade:duration=${transition.toFixed(3)}:offset=${offset.toFixed(3)}${output}`
+          `${previous}${next}xfade=transition=${transitionStyle}:duration=${transition.toFixed(3)}:offset=${offset.toFixed(3)}${output}`
         );
         previous = output;
         if (i < sceneDurations.length - 1) accumulated += sceneDurations[i];
@@ -404,8 +474,47 @@ async function renderOne(contentFile: string, settings: Settings, media: string[
     // The hook occupies only the opening 2 seconds. Narration and captions
     // begin afterwards, so the screen never carries both hook and subtitles.
     const hookAssFile = path.join(work, "hook.ass");
+    const hookBgFile = path.join(work, "hook_rounded_bg.png");
+    const hookFontDir = path.join(ROOT, "assets", "fonts");
+    const hookFontFile = path.join(hookFontDir, "NotoSerifDisplay-SemiBold.ttf");
     if (content.hook) {
-      const assEscape = (value: string) => value.replace(/\\/g, "\\\\").replace(/{/g, "\\{").replace(/}/g, "\\}").replace(/\r?\n/g, " ");
+      fs.mkdirSync(hookFontDir, { recursive: true });
+      if (!fs.existsSync(hookFontFile)) {
+        throw new Error(`Noto Serif Display hook font not found: ${hookFontFile}\\nPlace NotoSerifDisplay-SemiBold.ttf in assets/fonts.`);
+      }
+
+      const assEscape = (value: string) => value
+        .replace(/\\\\/g, "\\\\\\\\")
+        .replace(/{/g, "\\\\{")
+        .replace(/}/g, "\\\\}")
+        .replace(/\\r?\\n/g, "\\\\N");
+
+      // Hook-only typography and panel. Keep the existing subtitle pipeline untouched.
+      const hookFontSize = 100;
+      const hookWords = content.hook.trim().split(/\\s+/);
+      const hookLines: string[] = [];
+      let hookLine = "";
+      for (const word of hookWords) {
+        const candidate = hookLine ? `${hookLine} ${word}` : word;
+        if (candidate.length > 22 && hookLine) {
+          hookLines.push(hookLine);
+          hookLine = word;
+        } else {
+          hookLine = candidate;
+        }
+      }
+      if (hookLine) hookLines.push(hookLine);
+      const hookDisplayText = hookLines.join("\\n");
+
+      const longestHookLine = Math.max(1, ...hookLines.map(line => line.length));
+      const hookPanelWidth = Math.min(width - 80, Math.max(560, Math.ceil(longestHookLine * hookFontSize * 0.64 + 144)));
+      const hookPanelHeight = Math.max(220, hookLines.length * 148 + 96);
+      const hookPanelY = 135;
+      const hookTextCenterY = hookPanelY + hookPanelHeight / 2;
+
+      // Lower alpha makes the white glass panel noticeably more transparent.
+      writeRoundedHookBackground(hookBgFile, hookPanelWidth, hookPanelHeight, 40, 148);
+
       const hookAss = `[Script Info]
 ScriptType: v4.00+
 PlayResX: ${width}
@@ -413,10 +522,10 @@ PlayResY: ${height}
 ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Hook,Arial,46,&H00FFFFFF,&H000000FF,&H80000000,&H60000000,0,0,0,0,100,100,1,0,1,0,0,8,100,100,430,1
+Style: Hook,Noto Serif Display,${hookFontSize},&H003A263F,&H000000FF,&H00F7F1E8,&H00000000,0,0,0,0,100,100,0,0,1,0.8,0.4,5,34,34,0,1
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,0:00:02.00,Hook,,0,0,0,,{\\fad(250,350)}${assEscape(content.hook)}
+Dialogue: 0,0:00:00.00,0:00:03.00,Hook,,0,0,0,,{\\an5\\pos(${Math.round(width / 2)},${Math.round(hookTextCenterY)})\\fad(0,650)}${assEscape(hookDisplayText)}
 `;
       fs.writeFileSync(hookAssFile, hookAss, "utf8");
     }
@@ -436,8 +545,10 @@ Dialogue: 0,0:00:00.00,0:00:02.00,Hook,,0,0,0,,{\\fad(250,350)}${assEscape(conte
     args.push(...voiceInputs);
 
     const voiceStart = chosenMusic ? 2 : 1;
+    const hookBgInputIndex = voiceStart + voiceFiles.length;
+    if (content.hook) args.push("-loop", "1", "-i", hookBgFile);
     const hookFilter = content.hook
-      ? `[0:v]tpad=start_duration=2:start_mode=clone,subtitles='${escapeSubPath(hookAssFile)}'[hookv]`
+      ? `[0:v]setpts=PTS-STARTPTS[hookbase];[${hookBgInputIndex}:v]format=rgba,fade=t=out:st=2.35:d=0.65:alpha=1[hookbg];[hookbase][hookbg]overlay=x=(W-w)/2:y=135:enable='between(t,0,3)':eof_action=pass[hookpanel];[hookpanel]subtitles='${escapeSubPath(hookAssFile)}':fontsdir='${escapeSubPath(hookFontDir)}'[hookv]`
       : "[0:v]null[hookv]";
     let videoFilter = `${hookFilter};[hookv]null[vout]`;
     if (settings.subtitles.enabled) {
@@ -463,28 +574,30 @@ Dialogue: 0,0:00:00.00,0:00:02.00,Hook,,0,0,0,,{\\fad(250,350)}${assEscape(conte
         const bgPng = path.join(work, `subtitle_rounded_bg_${String(index).padStart(3, "0")}.png`);
         writeRoundedSubtitleBackground(bgPng, panelWidth, panelHeight, 22, 153);
 
-        const inputIndex = voiceStart + voiceFiles.length + index;
+        const inputIndex = voiceStart + voiceFiles.length + (content.hook ? 1 : 0) + index;
         args.push("-loop", "1", "-i", bgPng);
 
         const outputLabel = index === subtitleEntries.length - 1 ? "[bgdone]" : `[bg${index}]`;
-        const enable = subtitleEnableExpression([entry]);
+        const enable = subtitleEnableExpression([entry], content.hook ? 3 : 0);
         overlayFilters.push(
           `${previousVideo}[${inputIndex}:v]overlay=x=(W-w)/2:y=${panelY}:eof_action=pass:shortest=1:enable='${enable}'${outputLabel}`
         );
         previousVideo = outputLabel;
       });
 
-      videoFilter = `${overlayFilters.join(";")};${previousVideo}${subtitleFontFilter}[vout]`;
+      videoFilter = `${hookFilter};${overlayFilters.join(";")};${previousVideo}${subtitleFontFilter},tpad=stop_mode=clone:stop_duration=3[vout]`;
+    } else {
+      videoFilter = `${hookFilter};[hookv]tpad=stop_mode=clone:stop_duration=3[vout]`;
     }
     const voiceLabels = voiceFiles.map((_, i) => `[${voiceStart + i}:a]`).join("");
     const musicFilter = chosenMusic
       ? `;[voice]asplit=2[voice_sc][voice_mix];[1:a]aresample=48000,loudnorm=I=-18:TP=-2:LRA=7,volume=${Math.min(0.75, Math.max(0, settings.audio.musicVolume * 1.35))}[music];[music][voice_sc]sidechaincompress=threshold=0.08:ratio=2.5:attack=40:release=500[ducked];[ducked][voice_mix]amix=inputs=2:duration=first:dropout_transition=0[mix]`
       : "";
 
-    const voiceDelay = content.hook ? "adelay=2000|2000," : "";
+    const voiceDelay = content.hook ? "adelay=3000|3000," : "";
     const audioFilter = `${voiceLabels}concat=n=${voiceFiles.length}:v=0:a=1,aresample=48000,loudnorm=I=-16:TP=-1.5:LRA=9,${voiceDelay}volume=${settings.audio.voiceVolume}[voice]${musicFilter}`;
     args.push("-filter_complex", `${audioFilter};${videoFilter}`, "-map", "[vout]", "-map", chosenMusic ? "[mix]" : "[voice]");
-    args.push("-shortest", "-c:v", videoCodec, "-preset", preset, "-crf", String(crf),
+    args.push("-t", String(totalNarration + (content.hook ? 3 : 0) + 0.25), "-c:v", videoCodec, "-preset", preset, "-crf", String(crf),
       "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outputFile);
 
     execFileSync("ffmpeg", args, { stdio: "inherit" });
