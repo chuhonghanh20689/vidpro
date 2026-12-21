@@ -6,6 +6,7 @@ import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { deflateSync } from "node:zlib";
 import { randomInt } from "node:crypto";
+import { generateContentBatch } from "./content_generator.js";
 
 type Settings = {
   output: { width: number; height: number; fps: number; videoCodec: string; preset: string; crf: number };
@@ -934,9 +935,20 @@ async function main() {
   const pending = contents.map(file => tracking.contents.find(c => c.fileName === path.basename(file)))
     .filter((c): c is ContentRecord => Boolean(c && c.status === "pending"));
   if (!pending.length) {
-    console.log("No pending voice-over content. All available content has been used.");
-    if (!googleConfigured) console.log("Google upload skipped: credentials have not been added to .env yet.");
-    return;
+    console.log("No pending voice-over content. Checking automatic content generation...");
+    const generated = await generateContentBatch({
+      rootDir: ROOT,
+      contentDir: DIRS.content,
+      existingFiles: contents,
+      trackedIds: tracking.contents.map(item => item.contentId),
+      batchSize: 10
+    });
+    for (const story of generated) {
+      const fileName = `${story.id}.json`;
+      tracking.contents.push({ contentId: story.id, fileName, status: "pending" });
+      pending.push(tracking.contents[tracking.contents.length - 1]);
+    }
+    writeJsonAtomic(TRACK_FILE, tracking);
   }
 
   const count = Math.max(1, Math.floor(daily.videosPerRun || 1));

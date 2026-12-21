@@ -5,7 +5,9 @@
   "description": "Local-first folder-based video maker",
   "scripts": {
     "start": "tsx src/run.ts",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "test:groq": "tsx src/test_groq.ts",
+    "test:content": "tsx src/test_content_generation.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
