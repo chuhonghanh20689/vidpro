@@ -115,3 +115,11 @@ Stories, media, narration, and rendered files remain on your computer. VidPro do
 ## Description pools
 
 Publishing metadata is selected from `06_Description_Pools/<activePool>/`, matching the exact `activePool` key in `config/daily.json`. Each JSON file contains one `title`, one `description`, and its own `productUrl`. VidPro randomly selects one file without repeating it until the other files in that pool have been selected. The selected title, description, URL, and source filename are saved in tracking; upload retries therefore reuse the same metadata. `mediaPools.<name>.productUrl` is now ignored and may be removed from `daily.json` later if desired.
+
+## Campaign Calendar media source (LCN Page shared library)
+
+VidPro can follow the same monthly Campaign Calendar as LCN Page. Enable `campaignCalendar.enabled` in `config/daily.json` and set `campaignCalendar.pageProjectPath` (or `LCN_PAGE_PROJECT_PATH` in `.env`) to the local LCN Page project folder.
+
+For the section scheduled today, VidPro checks `01_Media/<section-slug>` first. If that folder already contains media, it uses it as-is. Otherwise it copies all images from the Page library at `fbpost/data/etsy-library/<section-slug>/` into the VidPro section folder (flattened with listing-folder prefixes to avoid filename collisions). If the Page library has no images for that section, VidPro reads Listing Management and Campaign Calendar, then fetches only that section's listings from Etsy and stores the first three listing images in the Page library before copying them into VidPro. It does not request Etsy when the VidPro section folder or Page section library already contains images.
+
+The section is resolved using the Page project's `etsy-monthly-plan.json` when available; if there is no matching plan, VidPro computes the same weighted monthly allocation from the two configured Google Sheets. Google Sheets credentials and Etsy credentials are read from VidPro `.env`; Etsy refresh-token rotation is saved in the Page project's `fbpost/data/etsy-oauth-token.json`.

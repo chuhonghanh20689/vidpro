@@ -15,5 +15,10 @@
       "folder": "01_Media/Pool_Quiet_Luxury",
       "productUrl": ""
     }
+  },
+  "campaignCalendar": {
+    "enabled": true,
+    "pageProjectPath": "../autopost-lcn-page",
+    "localSectionFolder": ""
   }
 }

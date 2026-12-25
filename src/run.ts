@@ -7,6 +7,7 @@ import { stdin as input, stdout as output } from "node:process";
 import { deflateSync } from "node:zlib";
 import { randomInt } from "node:crypto";
 import { generateContentBatch } from "./content_generator.js";
+import { resolveCampaignMedia, type CampaignListingMetadata } from "./campaign_media.js";
 
 type Settings = {
   output: { width: number; height: number; fps: number; videoCodec: string; preset: string; crf: number };
@@ -613,6 +614,7 @@ type DailyConfig = {
   videosPerRun: number;
   openingNoRepeatWindow: number;
   mediaPools: Record<string, { folder: string; productUrl?: string }>;
+  campaignCalendar?: { enabled?: boolean; pageProjectPath?: string; localSectionFolder?: string };
 };
 type DescriptionEntry = { title: string; description: string; productUrl: string };
 type DescriptionTracking = { fileName: string; usedAt: string };
@@ -798,6 +800,30 @@ function makeVideoInfo(description: DescriptionEntry, config: VideoInfoConfig) {
   ];
 }
 
+function makeCampaignVideoInfo(metadata: CampaignListingMetadata, config: VideoInfoConfig) {
+  const section = metadata.section.trim();
+  const sectionTagMap: Record<string, string[]> = {
+    "bridal": ["#BridalNails", "#WeddingNails", "#BridalPressOnNails"],
+    "bridesmaid": ["#BridesmaidNails", "#WeddingPartyNails", "#BridesmaidGifts"],
+    "luxe and valentine": ["#LuxuryPressOnNails", "#RomanticNails", "#ValentinesNails"],
+    "everyday elegance": ["#EverydayNails", "#ElegantNails", "#MinimalistNails"],
+    "celestial and vacation": ["#CelestialNails", "#VacationNails", "#SummerNails"],
+    "coquette and y2k": ["#CoquetteNails", "#Y2KNails", "#CuteNailDesigns"],
+    "gothic and halloween": ["#GothicNails", "#DarkNails", "#HalloweenNails"],
+    "christmas": ["#ChristmasNails", "#HolidayNails", "#FestiveNails"],
+  };
+  const key = section.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/&/g, "and").replace(/[^a-z0-9]+/g, " ").trim();
+  const sectionTags = sectionTagMap[key] || [`#${section.replace(/[^a-zA-Z0-9]/g, "")}Nails`];
+  const productTags = metadata.tags.map(tag => `#${tag.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-zA-Z0-9]+/g, "")}`).filter(tag => tag.length > 2);
+  const hashtags = [...new Set(["#LoveCoatedNail", "#PressOnNails", ...sectionTags, ...productTags])].slice(0, 10).join(" ");
+  const titleTemplate = config.titleTemplate || "{productTitle} | Love Coated Nail";
+  const descriptionTemplate = config.descriptionTemplate || "{productDescription}";
+  const title = truncateAtWord(replaceTokens(titleTemplate, { productTitle: metadata.title, section, contentTitle: metadata.title }), config.limits.title);
+  const baseDescription = metadata.description || `${metadata.title} by Love Coated Nail. Discover this ${section.toLowerCase()} press-on nail design.`;
+  const description = truncateAtWord(replaceTokens(descriptionTemplate, { productTitle: metadata.title, productDescription: baseDescription, section, contentText: baseDescription }), config.limits.description);
+  return makeVideoInfo({ title, description, productUrl: metadata.url }, { ...config, titleTemplate: "{contentTitle}", descriptionTemplate: "{contentText}", hashtag: hashtags, cta: "Shop here" });
+}
+
 function requiredEnv(name: string) {
   const value = process.env[name]?.trim();
   if (!value) throw new Error(`Google Drive upload is not configured. Add ${name} to .env when you are ready.`);
@@ -900,15 +926,29 @@ async function main() {
 
   const pool = daily.mediaPools[daily.activePool];
   if (!pool) throw new Error(`Unknown activePool '${daily.activePool}' in config/daily.json.`);
-  const mediaDir = path.resolve(ROOT, pool.folder);
-  if (!fs.existsSync(mediaDir)) throw new Error(`Media pool folder not found: ${mediaDir}`);
-  const media = listFiles(mediaDir, MEDIA_EXT);
+  let mediaDir = path.resolve(ROOT, pool.folder);
+  let activeMediaPool = daily.activePool;
+  let media: string[];
+  let campaignMetadata: CampaignListingMetadata | undefined;
+  if (daily.campaignCalendar?.enabled) {
+    const pageProjectPath = path.resolve(ROOT, daily.campaignCalendar.pageProjectPath || process.env.LCN_PAGE_PROJECT_PATH || '../autopost-lcn-page');
+    const resolved = await resolveCampaignMedia(pageProjectPath, daily.campaignCalendar.localSectionFolder);
+    mediaDir = resolved.folder;
+    activeMediaPool = `Campaign_${resolved.section}`;
+    media = resolved.files;
+    campaignMetadata = resolved.metadata;
+    console.log(`Campaign media source: ${resolved.source}`);
+    console.log(`Campaign metadata: ${resolved.metadata.title} | listing ${resolved.metadata.listingId} | ${resolved.metadata.url}`);
+  } else {
+    if (!fs.existsSync(mediaDir)) throw new Error(`Media pool folder not found: ${mediaDir}`);
+    media = listFiles(mediaDir, MEDIA_EXT);
+  }
   const music = listFiles(DIRS.music, MUSIC_EXT);
   const contents = listFiles(DIRS.content, new Set([".json", ".txt"])).sort(contentSort);
   if (!media.length) throw new Error(`No supported media found in ${mediaDir}.`);
   if (!contents.length) throw new Error("Add numbered .json content files (or legacy .txt files) to 03_Content.");
   const tracking = loadTracking(contents);
-  console.log(`Media pool: ${daily.activePool} (${media.length} files) | Music: ${music.length} | Content: ${contents.length}`);
+  console.log(`Media pool: ${activeMediaPool} (${media.length} files) | Music: ${music.length} | Content: ${contents.length}`);
 
   // A rendered item can be uploaded later without consuming the voice-over again.
   const uploadReady = tracking.videos.filter(v => v.status === "rendered" && fs.existsSync(v.outputFile));
@@ -968,12 +1008,22 @@ async function main() {
     content.status = "used"; content.usedAt = new Date().toISOString(); content.videoId = videoId;
     tracking.openingHistory.push(selection.opener);
     tracking.openingHistory = tracking.openingHistory.slice(-Math.max(5, daily.openingNoRepeatWindow ?? 3));
-    const selectedDescription = selectDescription(daily.activePool, tracking);
-    const publishValues = makeVideoInfo(selectedDescription.entry, infoConfig);
+    let publishValues: string[][];
+    let productUrl: string;
+    let descriptionFile: string | undefined;
+    if (campaignMetadata) {
+      publishValues = makeCampaignVideoInfo(campaignMetadata, infoConfig);
+      productUrl = campaignMetadata.url;
+    } else {
+      const selectedDescription = selectDescription(daily.activePool, tracking);
+      publishValues = makeVideoInfo(selectedDescription.entry, infoConfig);
+      productUrl = selectedDescription.entry.productUrl;
+      descriptionFile = selectedDescription.fileName;
+    }
     const record: VideoRecord = {
-      videoId, sequence, contentId: content.contentId, contentFile: content.fileName, mediaPool: daily.activePool,
+      videoId, sequence, contentId: content.contentId, contentFile: content.fileName, mediaPool: activeMediaPool,
       outputFile, status: "rendered", createdAt: new Date().toISOString(), driveFolderName: folderName,
-      productUrl: selectedDescription.entry.productUrl, descriptionFile: selectedDescription.fileName, publishValues,
+      productUrl, descriptionFile, publishValues,
     };
     tracking.videos.push(record);
     writeJsonAtomic(TRACK_FILE, tracking);
